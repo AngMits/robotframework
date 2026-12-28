@@ -22,69 +22,99 @@ import org.graalvm.python.embedding.GraalPyResources;
 import org.graalvm.python.embedding.VirtualFileSystem;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
 public class RobotFramework {
 
-    /**
-     * Main runner constructor for running robot framework tests
-     * @param args The tests and various arguments to be passed to the runner
-     * @return the execution status as integer, to be passed to the main method
-     * @throws Exception generic exception throwing
-     */
-    public static int run(String[] args) throws Exception {
-        Path tempDir = Files.createTempDirectory("robotframework-graalpy-");
+    private static final Context sharedContext;
 
-        GraalPyResources.extractVirtualFileSystemResources(
-                VirtualFileSystem.create(), tempDir);
+    static {
+        try {
+            Path tempDir = Files.createTempDirectory("robotframework-graalpy-");
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                RobotFramework.deleteDirectory(tempDir);
+            }));
+            GraalPyResources.extractVirtualFileSystemResources(
+                    VirtualFileSystem.create(), tempDir);
 
-        try (Context context = Context.newBuilder("python")
-                .apply(GraalPyResources.forExternalDirectory(tempDir))
-                .allowNativeAccess(true)
-                .allowCreateThread(true)
-                .allowCreateProcess(true)
-                .option("python.PosixModuleBackend", "native")
-                .option("python.AllowSignalHandlers", "true")
-                .build()) {
+            sharedContext = Context.newBuilder("python")
+                    .apply(GraalPyResources.forExternalDirectory(tempDir))
+                    .allowAllAccess(true)
+                    .allowNativeAccess(true)
+                    .allowCreateThread(true)
+                    .allowCreateProcess(true)
+                    .option("python.PosixModuleBackend", "native")
+                    .option("python.AllowSignalHandlers", "true")
+                    .option("python.IsolateNativeModules", "false") // Explicitly disable isolation
+                    .build();
 
-            Value runner = context.eval("python", """
-                from robot import run_cli
+            // Preload the runner
+            Value executeFunction = sharedContext.eval("python", """
+                    def execute(*args):
+                        args = list(args)
+                        if not args:
+                            return 1
 
-                def execute(*args):
-                    return run_cli(list(args), exit=False)
-
+                        command = args[0]
+                
+                        if command == 'rebot':
+                            from robot.rebot import rebot_cli
+                            return rebot_cli(args[1:], exit=False)
+                        elif command == 'libdoc':
+                            from robot.libdoc import libdoc_cli
+                            return libdoc_cli(args[1:], exit=False)
+                        elif command == 'testdoc':
+                            from robot.testdoc import TestDoc
+                            return TestDoc().execute_cli(args[1:], exit=False)
+                        elif command == 'run' or command.startswith('-'):
+                            from robot.run import run_cli
+                            return run_cli(args, exit=False)
+                        else:
+                            from robot.run import run_cli
+                            return run_cli(args, exit=False)
                 execute
                 """);
 
-            return runner.execute((Object[]) args).asInt();
-        } finally {
-            deleteDirectory(tempDir);
+            // Explicitly put the 'execute' function into the polyglot bindings
+            sharedContext.getPolyglotBindings().putMember("execute", executeFunction);
+        } catch (IOException e) {
+            throw new UncheckedIOException("Failed to setup GraalPy", e);
         }
     }
 
     /**
      * Recursively removes the opened context as cleanup
      * @param directory the directory to clean up
-     * @throws IOException throws the exception if cleanup fails
      */
-    private static void deleteDirectory(Path directory) throws IOException {
+    private static void deleteDirectory(Path directory) {
         if (Files.exists(directory)) {
             try (var paths = Files.walk(directory)) {
                 for (Path path : paths.sorted(
                         java.util.Comparator.reverseOrder()).toList()) {
                     Files.delete(path);
                 }
+            } catch (IOException ignored) {
             }
         }
     }
 
     /**
+     * Main runner constructor for running robot framework tests
+     * @param args The tests and various arguments to be passed to the runner
+     * @return the execution status as integer, to be passed to the main method
+     */
+    public static int run(String[] args) {
+        Value runner = sharedContext.getPolyglotBindings().getMember("execute");
+        return runner.execute((Object[]) args).asInt();
+    }
+
+    /**
      * The typical main Java method
      * @param args execution arguments
-     * @throws Exception generic exception catcher
      */
-    public static void main(String[] args) throws Exception {
+    public static void main(String[] args) {
         System.exit(run(args));
     }
 }

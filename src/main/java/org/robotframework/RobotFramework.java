@@ -74,8 +74,8 @@ public class RobotFramework {
                         else:
                             from robot.run import run_cli
                             return run_cli(args, exit=False)
-                execute
-                """);
+                    execute
+                    """);
 
             // Explicitly put the 'execute' function into the polyglot bindings
             sharedContext.getPolyglotBindings().putMember("execute", executeFunction);
